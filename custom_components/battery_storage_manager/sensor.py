@@ -114,6 +114,7 @@ class OperatingModeSensor(BatteryStorageBaseSensor):
             "battery_soc": d.get("battery_soc"),
             "grid_power": d.get("grid_power"),
             "planned_action": d.get("planned_action"),
+            "charge_fault": d.get("charge_fault"),
             "allow_grid_charging": d.get("allow_grid_charging"),
             "allow_discharging": d.get("allow_discharging"),
             "use_solar_forecast": d.get("use_solar_forecast"),

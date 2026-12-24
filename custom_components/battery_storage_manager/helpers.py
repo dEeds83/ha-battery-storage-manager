@@ -96,3 +96,86 @@ def should_self_correct_target(
     if actual_age_s is not None and actual_age_s > max_age_s:
         return False
     return (target_w - actual_w) > deadband_w
+
+
+EFFICIENCY_MIN_PLAUSIBLE = 0.5  # darunter: Messfehler oder defekter Lader
+
+
+def weighted_efficiency(samples: list[tuple[float, float]]) -> float | None:
+    """Energy-weighted mean of ``(efficiency, kwh)`` samples.
+
+    Unplausible Werte (< 50 % oder > 100 %) werden verworfen: ein einzelner
+    Tag mit defektem Lader (z.B. 2,7 %) wuerde sonst den Optimizer ueber
+    Wochen blockieren. Returns None ohne brauchbare Messung, dann gilt der
+    konfigurierte Wirkungsgrad.
+    """
+    valid = [
+        (eff, kwh) for eff, kwh in samples
+        if EFFICIENCY_MIN_PLAUSIBLE <= eff <= 1.0 and kwh > 0
+    ]
+    total = sum(kwh for _, kwh in valid)
+    if total <= 0:
+        return None
+    return sum(eff * kwh for eff, kwh in valid) / total
+
+
+CHARGE_FAULT_MIN_W = 20.0     # darunter gilt der Akku als "laedt nicht"
+CHARGE_FAULT_DELAY_S = 300.0  # Anlaufzeit fuer Netzteil und Sensoren
+CHARGE_FAULT_MAX_SOC = 98.0   # darueber drosselt das BMS regulaer
+
+
+class ChargeFaultMonitor:
+    """Detects grid charging that is active without any battery power."""
+
+    def __init__(self) -> None:
+        self.active = False
+        self._since_s: float | None = None
+
+    def update(
+        self,
+        charging: bool,
+        battery_power_w: float | None,
+        soc: float | None,
+        now_s: float,
+    ) -> str | None:
+        """Feed one tick; returns "fault", "recovered" or None.
+
+        Eine Stoerung bleibt ueber Lade-Pausen aktiv, bis beim Laden wieder
+        Leistung im Akku ankommt.
+        """
+        if (
+            not charging
+            or battery_power_w is None
+            or (soc is not None and soc >= CHARGE_FAULT_MAX_SOC)
+        ):
+            self._since_s = None
+            return None
+        if battery_power_w >= CHARGE_FAULT_MIN_W:
+            self._since_s = None
+            if self.active:
+                self.active = False
+                return "recovered"
+            return None
+        if self._since_s is None:
+            self._since_s = now_s
+        if not self.active and now_s - self._since_s >= CHARGE_FAULT_DELAY_S:
+            self.active = True
+            return "fault"
+        return None
+
+
+def empty_plan_reason(prices: list[float], efficiency: float) -> str:
+    """Explain why a plan has neither charge nor discharge slots.
+
+    Args:
+        prices: Slot prices in EUR/kWh.
+        efficiency: Round-trip efficiency used by the optimizer (0-1).
+    """
+    if not prices:
+        return "Keine Preisdaten verfügbar"
+    low = f"{min(prices) * 100:.1f}".replace(".", ",")
+    high = f"{max(prices) * 100:.1f}".replace(".", ",")
+    return (
+        f"Kein lohnender Slot (Preise {low}–{high} ct, "
+        f"Wirkungsgrad {efficiency * 100:.0f} %)"
+    )

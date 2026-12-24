@@ -94,7 +94,12 @@ from .consumption import ConsumptionMixin
 from .devices import DevicesMixin
 from .epex import EpexMixin
 from .history import HistoryMixin
-from .helpers import combine_grid_power
+from .helpers import (
+    ChargeFaultMonitor,
+    combine_grid_power,
+    empty_plan_reason,
+    weighted_efficiency,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -246,6 +251,9 @@ class BatteryStorageCoordinator(
         self._measured_charge_efficiency: float | None = None
         self._measured_discharge_efficiency: float | None = None
         self._measured_roundtrip_efficiency: float | None = None
+
+        # Watchdog: Netzladen aktiv, aber keine Leistung am Akku
+        self._charge_fault = ChargeFaultMonitor()
 
         # Average price of currently stored battery energy (FIFO-light:
         # running cost-pool, avg = pool / stored_kwh).
@@ -480,6 +488,9 @@ class BatteryStorageCoordinator(
         await self._load_solar_calibration()
         await self._load_efficiency_data()
         self._read_sensor_states()
+        # Vor der Validierung: die setzt den Modus auf IDLE zurueck, wenn eine
+        # Steckdose nicht einschaltet, und wuerde die Stoerung verdecken.
+        await self._check_charge_fault()
         self._validate_operating_mode()
         await self._check_tibber_watchdog()
         await self._record_consumption()
@@ -778,29 +789,27 @@ class BatteryStorageCoordinator(
     def _recalculate_rolling_efficiency(self) -> None:
         """Recalculate rolling average efficiency from history + today."""
         # Collect all data points (history + today if enough data)
-        charge_effs = []
-        discharge_effs = []
+        charge_effs: list[tuple[float, float]] = []
+        discharge_effs: list[tuple[float, float]] = []
 
         for entry in self._eff_history[-self._eff_rolling_days:]:
             if entry.get("charge_eff") is not None:
-                charge_effs.append(entry["charge_eff"])
+                charge_effs.append((entry["charge_eff"], entry.get("charge_kwh", 0.1)))
             if entry.get("discharge_eff") is not None:
-                discharge_effs.append(entry["discharge_eff"])
+                discharge_effs.append(
+                    (entry["discharge_eff"], entry.get("discharge_kwh", 0.1))
+                )
 
         # Add today's live values if enough data
         if self._eff_charge_grid_kwh > 0.1:
             today_charge = min(1.0, self._eff_charge_battery_kwh / self._eff_charge_grid_kwh)
-            charge_effs.append(today_charge)
+            charge_effs.append((today_charge, self._eff_charge_grid_kwh))
         if self._eff_discharge_battery_kwh > 0.1:
             today_discharge = min(1.0, self._eff_discharge_grid_kwh / self._eff_discharge_battery_kwh)
-            discharge_effs.append(today_discharge)
+            discharge_effs.append((today_discharge, self._eff_discharge_battery_kwh))
 
-        self._measured_charge_efficiency = (
-            sum(charge_effs) / len(charge_effs) if charge_effs else None
-        )
-        self._measured_discharge_efficiency = (
-            sum(discharge_effs) / len(discharge_effs) if discharge_effs else None
-        )
+        self._measured_charge_efficiency = weighted_efficiency(charge_effs)
+        self._measured_discharge_efficiency = weighted_efficiency(discharge_effs)
         if self._measured_charge_efficiency and self._measured_discharge_efficiency:
             self._measured_roundtrip_efficiency = (
                 self._measured_charge_efficiency * self._measured_discharge_efficiency
@@ -924,6 +933,63 @@ class BatteryStorageCoordinator(
 
         if changed:
             self._recalculate_rolling_efficiency()
+
+    async def _check_charge_fault(self) -> None:
+        """Warn when grid charging runs but no power reaches the battery."""
+        # Vorzeichenbehaftet (positiv = Laden), anders als _battery_real_power:
+        # Entladestrom ist kein Beweis fuer funktionierende Lader.
+        power = None
+        if self._battery_voltage is not None and self._battery_current is not None:
+            power = self._battery_voltage * self._battery_current
+        event = self._charge_fault.update(
+            self._operating_mode == MODE_CHARGING,
+            power,
+            self._battery_soc,
+            dt_util.utcnow().timestamp(),
+        )
+        if event is None:
+            return
+
+        if event == "fault":
+            msg = (
+                "Netzladen ist seit 5 Minuten aktiv, aber am Akku kommt keine "
+                "Leistung an. Bitte Ladegeräte, Steckdosen und Laderegler prüfen."
+            )
+            _LOGGER.warning(msg)
+            self._log_optimization(f"Ladestörung: {msg}")
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "Battery Storage Manager: Ladestörung",
+                    "message": msg,
+                    "notification_id": self._charge_fault_notification_id,
+                },
+            )
+        else:
+            _LOGGER.info("Ladestörung behoben: Akku nimmt wieder Leistung auf")
+            self._log_optimization("Ladestörung behoben")
+            await self._dismiss_charge_fault_notification()
+
+    @property
+    def _charge_fault_notification_id(self) -> str:
+        return f"{DOMAIN}_{self.entry.entry_id}_charge_fault"
+
+    async def _dismiss_charge_fault_notification(self) -> None:
+        await self.hass.services.async_call(
+            "persistent_notification",
+            "dismiss",
+            {"notification_id": self._charge_fault_notification_id},
+        )
+
+    async def dismiss_charge_fault(self) -> None:
+        """Remove an open fault notification on unload.
+
+        Der Stoerungsstatus lebt nur im Speicher; nach einem Reload wuerde
+        niemand die alte Meldung mehr entfernen.
+        """
+        if self._charge_fault.active:
+            await self._dismiss_charge_fault_notification()
 
     def _validate_operating_mode(self) -> None:
         """Ensure operating mode matches actual device states.
@@ -1516,7 +1582,7 @@ class BatteryStorageCoordinator(
         slot_data, slot_h = self._build_slot_data(now)
         if not slot_data:
             self._battery_plan = []
-            self._plan_summary = "Keine Preisdaten verfügbar"
+            self._plan_summary = empty_plan_reason([], 0.0)
             return
 
         # Battery parameters scaled to slot duration
@@ -1949,7 +2015,9 @@ class BatteryStorageCoordinator(
             )
         if discharge_count:
             parts.append(f"{_fmt_duration(discharge_count)} Entladen")
-        self._plan_summary = " | ".join(parts) if parts else "Kein Plan erstellt"
+        self._plan_summary = " | ".join(parts) or empty_plan_reason(
+            [h["price"] for h in hourly_data], efficiency
+        )
 
         self._estimated_savings = round(max(0, actual_profit), 2)
 
@@ -2576,6 +2644,7 @@ class BatteryStorageCoordinator(
             "stored_avg_price_ct": round(
                 self._stored_cost_eur / self._stored_kwh * 100, 2
             ) if self._stored_kwh > 0.01 else None,
+            "charge_fault": self._charge_fault.active,
             "allow_grid_charging": self._allow_grid_charging,
             "allow_discharging": self._allow_discharging,
             "allow_solar_charging": self._allow_solar_charging,

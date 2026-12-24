@@ -15,7 +15,7 @@ from .coordinator import BatteryStorageCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-CARD_VERSION = "2.54.1"
+CARD_VERSION = "2.55.0"
 FRONTEND_DIR = Path(__file__).parent / "frontend"
 FRONTEND_CARDS = [
     "battery-plan-card.js",
@@ -266,6 +266,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         coordinator: BatteryStorageCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
         coordinator.stop()
+        await coordinator.dismiss_charge_fault()
 
     if not hass.data[DOMAIN]:
         hass.data.pop(DOMAIN)

@@ -1,7 +1,7 @@
 # Battery Storage Manager
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![Version](https://img.shields.io/badge/version-2.54.1-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
+[![Version](https://img.shields.io/badge/version-2.55.0-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
 
 Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekoppelten Batteriespeichern basierend auf dynamischen Strompreisen (Tibber), Solarprognosen und lernender Verbrauchsoptimierung.
 
@@ -13,7 +13,8 @@ Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekopp
 - **Exponentielle Verbrauchsprognose** – Gewichteter Durchschnitt (α=0,85) bevorzugt aktuelle Tage, erkennt Trends
 - **EPEX Predictor Terminal-Value** – Bestimmt ob Akku am Tibber-Ende voll oder leer sein soll (keine falschen Aktionen)
 - **Batterie-Zykluskosten** – Konfigurierbarer Degradationskostenparameter (ct/kWh) verhindert unprofitable Mini-Arbitrage
-- **Roundtrip-Effizienz** – Konfigurierbar (Standard 85%), wird automatisch aus Smartshunt V×I-Messdaten kalibriert wenn verfügbar
+- **Roundtrip-Effizienz** – Konfigurierbar (Standard 85%), wird automatisch aus Smartshunt V×I-Messdaten kalibriert wenn verfügbar (nach kWh gewichtet, unplausible Tage unter 50 % werden ignoriert)
+- **Ladestörungs-Warnung** – Läuft Netzladen 5 Minuten, ohne dass Leistung am Akku ankommt (Smartshunt V×I < 20 W), erscheint eine HA-Benachrichtigung; `charge_fault` am Betriebsmodus-Sensor bleibt gesetzt, bis beim Netzladen wieder Leistung am Akku ankommt (oder die Integration neu geladen wird)
 - **15-Minuten-Preisauflösung** – Volle Granularität dynamischer Tibber-Tarife (15/30/60 Min, auto-erkannt)
 - **Tibber-Tomorrow-Fallback** – Liefert die Tibber-Action nur Heute (15-Min) und keine Tomorrow-Preise, werden Morgen-Stundenpreise direkt aus dem pyTibber-Cache (`hass.data["tibber"]`) ergänzt. Wenn auch dort keine Daten: optionaler GraphQL-Direkt-Fallback gegen `api.tibber.com` mit User-API-Token (30-Min-Cache). Plan-Horizont bleibt >24h auch wenn die HA-Tibber-Integration Tomorrow zurückhält
 - **Voller Netzpreis für Lade-Entscheidung** – DP bewertet Laden zum vollen Netzpreis, nicht zum effektiven Preis. Solar-Überschuss wird in hold/idle automatisch opportunistisch geladen — kostenlos und ohne Netz-Risiko. So werden nur wirklich günstige Slots für Netz-Laden verwendet
@@ -192,7 +193,7 @@ Die Integration unterstützt beliebig viele Solarprognose-Sensoren. Alle Prognos
 | Wechselrichter Soll-Leistung | Vom Plugin gesetzter Zielwert für den Wechselrichter in Watt |
 | Nächstes günstiges Fenster | Zeitpunkt der nächsten günstigen Preisperiode |
 | Nächstes teures Fenster | Zeitpunkt der nächsten teuren Preisperiode |
-| Speicherplan | Tagesplan-Zusammenfassung mit vollständigem Plan als Attribut |
+| Speicherplan | Tagesplan-Zusammenfassung mit vollständigem Plan als Attribut; ohne Lade-/Entlade-Slots mit Begründung (z. B. „Kein lohnender Slot (Preise 27,7–35,6 ct, Wirkungsgrad 84 %)") |
 | Geplante Aktion | Aktuelle Aktion dieses Zeitslots (Laden/Entladen/Solar/Halten/Inaktiv) |
 | Erwartete Solarproduktion | Verbleibende erwartete Solarproduktion heute in kWh |
 | Verbrauchsprognose | Vorhergesagter Hausverbrauch der aktuellen Stunde (W), 24h-Forecast als Attribut |
@@ -216,7 +217,7 @@ Die Integration unterstützt beliebig viele Solarprognose-Sensoren. Alle Prognos
 | Solarladen erlauben | Solar-Überschuss-Absorption (Master-Schalter, OFF = Zero-Export, alles wird eingespeist) |
 | Solarprognose nutzen | Solarbasierte Planung ein-/ausschalten |
 | PV-Abschaltung bei Negativpreis | Auto-Off der PV-Schalter bei `< 0 ct/kWh` ein-/ausschalten (Default: an). OFF schaltet pausierte PV einmalig wieder ein. |
-| Solaranlagen aus (manuell) | Manueller Override: alle konfigurierten PV-Switches dauerhaft aus, unabhängig vom Preis. Speicherplan rechnet während Override mit Solar=0. |
+| Solaranlagen aus (manuell) | Manueller Override: alle konfigurierten PV-Switches dauerhaft aus, unabhängig vom Preis. Speicherplan rechnet während Override mit Solar=0. Hinweis: Der Sammelschalter im Kopf einer Entities-Karte schaltet diesen Override mit ein, deshalb dort `show_header_toggle: false` setzen. |
 
 ### Zahlenwerte (Slider)
 
