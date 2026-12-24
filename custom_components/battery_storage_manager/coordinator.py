@@ -492,6 +492,7 @@ class BatteryStorageCoordinator(
         # Steckdose nicht einschaltet, und wuerde die Stoerung verdecken.
         await self._check_charge_fault()
         self._validate_operating_mode()
+        await self._cut_runaway_dimmer()
         await self._check_tibber_watchdog()
         await self._record_consumption()
         await self._update_price_forecast()
@@ -2342,14 +2343,20 @@ class BatteryStorageCoordinator(
         self._manual_enable_grace = False
         await self._start_discharging()
 
-    async def stop_all(self) -> None:
-        """Turn off all chargers and inverters."""
+    async def stop_all(self, keep_dimmer_supply: bool = False) -> None:
+        """Turn off all chargers and inverters.
+
+        Args:
+            keep_dimmer_supply: Regelbare Lader nur auf 0 W setzen und ihren
+                Enable-Switch anlassen (normaler Leerlauf). Sonst haengt jeder
+                Ladestart daran, dass die Steckdose erreichbar ist.
+        """
         for i, charger in enumerate(self._chargers):
             if charger.get("type") == CHARGER_TYPE_DIMMER:
                 # Komplettes Stop: Power 0 + optionaler Enable-Switch off.
                 await self._set_dimmer_power(i, 0)
                 enable_switch = charger.get("switch", "")
-                if enable_switch:
+                if enable_switch and not keep_dimmer_supply:
                     await self.hass.services.async_call(
                         "switch", "turn_off", {"entity_id": enable_switch}
                     )

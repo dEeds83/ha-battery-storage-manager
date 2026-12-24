@@ -13,10 +13,14 @@ from .const import (
     MODE_DISCHARGING,
     MODE_IDLE,
     MODE_SOLAR_CHARGING,
+    STRATEGY_MANUAL,
 )
 from .helpers import dimmer_step, should_self_correct_target
 
 _LOGGER = logging.getLogger(__name__)
+
+DIMMER_RUNAWAY_MIN_W = 50.0    # deutlich ueber Standby (~8 W)
+DIMMER_RUNAWAY_DELAY_S = 90.0  # Relay-Automationen senden oft nur 1x pro Minute
 
 
 class DevicesMixin:
@@ -488,7 +492,7 @@ class DevicesMixin:
         self._pid_last_error = None
 
     async def _set_mode_idle(self) -> None:
-        """Set idle mode - turn off all devices."""
+        """Set idle mode: chargers and inverter off, dimmer supply stays on."""
         any_device_on = (
             any(c["active"] for c in self._chargers) or self._inverter_active
         )
@@ -497,7 +501,52 @@ class DevicesMixin:
 
         _LOGGER.info("Setting battery to idle mode")
         self._reset_pid()
-        await self.stop_all()
+        await self.stop_all(keep_dimmer_supply=True)
+
+    async def _cut_runaway_dimmer(self) -> None:
+        """Cut the supply of a dimmer that keeps drawing power at 0 W target.
+
+        Sicherheitsnetz, weil der Enable-Switch im Leerlauf an bleibt: Kommt
+        der Sollwert 0 nicht beim Lader an (Relay-Automation aus, Regler
+        haengt), wuerde er sonst ungewollt weiterladen. Braucht einen eigenen
+        Ist-Leistungssensor. Im manuellen Betrieb steuert der User selbst,
+        ausser beim Zwangsentladen: da haelt die Integration den Lader auf 0.
+        """
+        responsible = not self._manual_enable_grace and (
+            self._strategy != STRATEGY_MANUAL
+            or self._operating_mode == MODE_DISCHARGING
+        )
+        now_s = dt_util.utcnow().timestamp()
+        for c in self._chargers:
+            if c.get("type") != CHARGER_TYPE_DIMMER:
+                continue
+            enable_switch = c.get("switch", "")
+            if (
+                not responsible
+                or not enable_switch
+                or not c.get("actual_power_entity")
+                or (c.get("target_power") or 0) > 0
+                or (c.get("measured_power") or 0) < DIMMER_RUNAWAY_MIN_W
+            ):
+                c.pop("runaway_since", None)
+                continue
+            state = self.hass.states.get(enable_switch)
+            if state is not None and state.state == "off":
+                c.pop("runaway_since", None)
+                continue
+            if now_s - c.setdefault("runaway_since", now_s) < DIMMER_RUNAWAY_DELAY_S:
+                continue
+            msg = (
+                f"Lader zieht trotz Sollwert 0 W noch {c['measured_power']:.0f} W, "
+                "Steckdose wird abgeschaltet"
+            )
+            _LOGGER.warning(msg)
+            self._log_optimization(msg)
+            await self.hass.services.async_call(
+                "switch", "turn_off", {"entity_id": enable_switch}
+            )
+            # Bei nicht erreichbarer Steckdose nach erneuter Wartezeit wiederholen.
+            c.pop("runaway_since", None)
 
     async def _set_inverter_power(self, value: float) -> None:
         """Set inverter power entity to a specific value."""
@@ -528,7 +577,7 @@ class DevicesMixin:
         Optional enable-switch wird einmalig eingeschaltet, aber NICHT bei
         target=0 wieder ausgeschaltet — Netzteil bleibt an und wird auf 0
         geregelt (kein ständiges On/Off-Toggling). Komplettes Aus passiert
-        nur via stop_all().
+        nur via stop_all() (User-Stopp) oder _cut_runaway_dimmer().
         """
         if idx < 0 or idx >= len(self._chargers):
             return
@@ -557,8 +606,12 @@ class DevicesMixin:
                     "switch", "turn_on", {"entity_id": enable_switch},
                 )
 
-        # Deadband: skip tiny changes.
-        if abs(target - (c.get("target_power") or 0)) < 10:
+        if want_on:
+            c.pop("runaway_since", None)
+
+        # Deadband: skip tiny changes, but always write a step down to 0 W.
+        current = c.get("target_power") or 0
+        if target == current or (want_on and abs(target - current) < 10):
             c["active"] = want_on
             return
 

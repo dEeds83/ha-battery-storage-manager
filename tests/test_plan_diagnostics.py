@@ -163,6 +163,7 @@ class TestChargeFaultMonitor:
         c._tibber_price_entity = c._tibber_prices_entity = ""
         c._charge_fault = coord_mod.ChargeFaultMonitor()
         c._strategy = coord_mod.STRATEGY_PRICE_OPTIMIZED
+        c._manual_enable_grace = False
         c._chargers = [{"active": False}]
         c._battery_voltage, c._battery_current, c._battery_soc = 52.0, 0.0, 50.0
         c._log_optimization = MagicMock()

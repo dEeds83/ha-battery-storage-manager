@@ -1,7 +1,7 @@
 # Battery Storage Manager
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![Version](https://img.shields.io/badge/version-2.55.0-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
+[![Version](https://img.shields.io/badge/version-2.55.1-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
 
 Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekoppelten Batteriespeichern basierend auf dynamischen Strompreisen (Tibber), Solarprognosen und lernender Verbrauchsoptimierung.
 
@@ -120,7 +120,7 @@ Bei der Konfiguration wird zunächst der **Ladegerät-Typ** gewählt:
 | Parameter | Beschreibung | Standard |
 |-----------|-------------|----------|
 | Sollwert-Entity | Number/Input-Number für die Sollleistung (Pflicht) | – |
-| Optionaler Enable-Switch | Switch zum Ein-/Ausschalten zusätzlich zum Sollwert | – |
+| Optionaler Enable-Switch | Switch zum Ein-/Ausschalten zusätzlich zum Sollwert. Bleibt im Leerlauf an (Sollwert 0 W). Aus geht er beim Ausschalten von Automatik-Modus, Solarladen, Zwangsladen oder Zwangsentladen, über den Stopp-Service sowie als Notabschaltung, wenn der Lader trotz Sollwert 0 W 90 s lang mindestens 50 W zieht (im Automatikbetrieb und beim Zwangsentladen, braucht Ist-Leistungssensor) | – |
 | Maximalleistung | Obergrenze in Watt | 1000 W |
 | Minimalleistung | Untergrenze; darunter wird auf 0 gesetzt | 0 W |
 | AC-Eingangsleistung Sensor | Optionaler Sensor mit gemessener AC-Leistung (Eingang, **nicht** DC-Ausgang). Wird für Effizienz-Tracking verwendet. | – |
