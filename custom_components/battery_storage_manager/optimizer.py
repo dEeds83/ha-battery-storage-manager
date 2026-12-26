@@ -15,6 +15,7 @@ Both functions are side-effect-free and operate solely on the data passed in.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -1254,3 +1255,199 @@ def compute_presolar_discharge_hours(
                 result.add(i)
     result.update(forced_indices)
     return result
+
+
+def solve_lookahead(
+    known: list[dict],
+    future: list[dict],
+    current_soc: float,
+    *,
+    cap: float,
+    efficiency: float,
+    cycle_cost_eur: float,
+    min_soc: float,
+    max_soc: float,
+    solar_max_soc: float,
+    terminal_value_per_kwh: float,
+    target_soc: float | None = None,
+    target_slots: int | None = None,
+    target_deadline: int | None = None,
+) -> tuple[list[str], float]:
+    """Plan the known slots while valuing leftover energy with forecast slots.
+
+    Instead of pricing the energy left at the end of the known prices with a
+    flat value, the forecast slots are solved as well. Only actions for the
+    known slots are returned. The value function is interpolated between SOC
+    grid points, so small slot energies are not lost to rounding.
+
+    Args:
+        known: Slots with fixed prices. Keys: ``price`` (EUR/kWh),
+            ``charge_kwh``, ``discharge_kwh``, ``solar_surplus_kwh``.
+        future: Forecast slots with the same keys (may be longer slots).
+        current_soc: Current SOC in percent.
+        cap: Battery capacity (kWh).
+        efficiency: Round-trip efficiency (0-1).
+        cycle_cost_eur: Cycle cost (EUR/kWh).
+        min_soc: Minimum SOC in percent.
+        max_soc: SOC limit for grid charging in percent.
+        solar_max_soc: SOC limit for solar charging in percent.
+        terminal_value_per_kwh: Value of energy left after the last slot.
+        target_soc: User-selected SOC for the next charge, ``None`` = automatic.
+        target_slots: Number of known slots the target applies to, ``None`` =
+            all. Within them it limits grid charging.
+        target_deadline: Slot index before which the target must be reached,
+            see ``find_target_deadline``. ``None`` = upper limit only.
+
+    Returns:
+        ``(actions, profit)``. *profit* compares the plan with leaving the
+        battery untouched during the known slots.
+    """
+    n = len(known)
+    if n == 0 or cap <= 0:
+        return ["idle"] * n, 0.0
+
+    applies = n if target_slots is None else max(0, min(n, target_slots))
+    limit = max_soc if target_soc is None else min(max_soc, target_soc)
+    slots = known + future
+    limits = [limit] * applies + [max_soc] * (len(slots) - applies)
+    args = (cap, efficiency, cycle_cost_eur, min_soc, solar_max_soc)
+
+    floor = None
+    if target_soc is not None and target_deadline is not None:
+        # A remainder below the smallest allowed charge must not count as a
+        # shortfall. The plan would discharge just to make whole slots fit.
+        sliver = _MIN_SLOT_SHARE * max(h["charge_kwh"] for h in known) / cap * 100
+        floor = (max(0, min(n, target_deadline)), limit - sliver)
+
+    dp = _lookahead_values(slots, limits, terminal_value_per_kwh, floor, *args)
+    actions = _lookahead_actions(known, limits, dp, current_soc, *args)
+    profit = _interp(dp[0], current_soc, min_soc) - _interp(
+        dp[n], current_soc, min_soc
+    )
+    return actions, profit
+
+
+def find_target_deadline(
+    actions: list[str], known: list[dict], target_slots: int
+) -> int | None:
+    """Return the slot index before which a manual target should be reached.
+
+    That is the first discharge after the next planned charge, or after the
+    cheapest slot if no charge is planned.
+
+    Args:
+        actions: Automatic plan for the known slots.
+        known: The known slots.
+        target_slots: Number of known slots the target applies to.
+
+    Returns:
+        The slot index, or ``None`` if no discharge follows.
+    """
+    window = range(min(target_slots, len(actions)))
+    if not window:
+        return None
+    anchor = next((i for i in window if actions[i] == "charge"), None)
+    if anchor is None:
+        anchor = min(window, key=lambda i: known[i]["price"])
+    return next((i for i in window[anchor + 1:] if actions[i] == "discharge"), None)
+
+
+_LOOKAHEAD_STEP = 0.5  # SOC grid in percent
+_MIN_SLOT_SHARE = 0.1  # smallest part of a slot worth switching for
+_TARGET_PENALTY_EUR = 10.0  # per kWh below the target, dominates any price
+
+
+def _interp(values: list[float], soc: float, min_soc: float) -> float:
+    """Interpolate a value row at an arbitrary SOC."""
+    pos = max(0.0, (soc - min_soc) / _LOOKAHEAD_STEP)
+    idx = int(pos)
+    if idx >= len(values) - 1:
+        return values[-1]
+    frac = pos - idx
+    return values[idx] * (1 - frac) + values[idx + 1] * frac
+
+
+def _lookahead_options(
+    h: dict, soc: float, limit: float, cap: float, efficiency: float,
+    cycle_cost_eur: float, min_soc: float, solar_max_soc: float,
+) -> list[tuple[str, float, float]]:
+    """Return feasible ``(action, cash, next_soc)`` options for one slot."""
+    half_cycle = cycle_cost_eur / 2
+    solar = max(0.0, h.get("solar_surplus_kwh", 0.0) or 0.0) / cap * 100
+
+    def with_solar(level: float) -> float:
+        return max(level, min(solar_max_soc, level + solar))
+
+    options = [("idle", 0.0, with_solar(soc))]
+    charge = min(h["charge_kwh"], (limit - soc) / 100 * cap)
+    # Skip slots that would only top up a sliver.
+    if h["charge_kwh"] > 0 and charge >= _MIN_SLOT_SHARE * h["charge_kwh"]:
+        cash = -charge * (h["price"] + half_cycle)
+        options.append(("charge", cash, soc + charge / cap * 100))
+    discharge = min(h["discharge_kwh"], (soc - min_soc) / 100 * cap)
+    if h["discharge_kwh"] > 0 and discharge >= _MIN_SLOT_SHARE * h["discharge_kwh"]:
+        cash = discharge * (efficiency * h["price"] - half_cycle)
+        if cash > 0:
+            options.append(
+                ("discharge", cash, with_solar(soc - discharge / cap * 100))
+            )
+    return options
+
+
+def _lookahead_values(
+    slots: list[dict], limits: list[float], terminal: float,
+    floor: tuple[int, float] | None, cap: float, efficiency: float,
+    cycle_cost_eur: float, min_soc: float, solar_max_soc: float,
+) -> list[list[float]]:
+    """Backward pass: value of every SOC grid point before each slot."""
+    top = max(solar_max_soc, max(limits))
+    count = int(math.ceil((top - min_soc) / _LOOKAHEAD_STEP)) + 1
+    grid = [min(top, min_soc + i * _LOOKAHEAD_STEP) for i in range(count)]
+
+    def penalise(row: list[float], t: int) -> list[float]:
+        if floor is None or t != floor[0]:
+            return row
+        return [
+            v - max(0.0, floor[1] - soc) / 100 * cap * _TARGET_PENALTY_EUR
+            for v, soc in zip(row, grid)
+        ]
+
+    n = len(slots)
+    dp: list[list[float]] = [[]] * (n + 1)
+    dp[n] = penalise([(s - min_soc) / 100 * cap * terminal for s in grid], n)
+    for t in range(n - 1, -1, -1):
+        nxt = dp[t + 1]
+        dp[t] = penalise([
+            max(
+                cash + _interp(nxt, soc_next, min_soc)
+                for _, cash, soc_next in _lookahead_options(
+                    slots[t], soc, limits[t], cap, efficiency,
+                    cycle_cost_eur, min_soc, solar_max_soc,
+                )
+            )
+            for soc in grid
+        ], t)
+    return dp
+
+
+def _lookahead_actions(
+    slots: list[dict], limits: list[float], dp: list[list[float]],
+    current_soc: float, cap: float, efficiency: float,
+    cycle_cost_eur: float, min_soc: float, solar_max_soc: float,
+) -> list[str]:
+    """Forward pass with the exact (not grid-rounded) SOC."""
+    soc = max(min_soc, current_soc)
+    actions: list[str] = []
+    for t, h in enumerate(slots):
+        best = None
+        for act, cash, soc_next in _lookahead_options(
+            h, soc, limits[t], cap, efficiency,
+            cycle_cost_eur, min_soc, solar_max_soc,
+        ):
+            value = cash + _interp(dp[t + 1], soc_next, min_soc)
+            # Prefer the earlier option (idle first) unless clearly better.
+            if best is None or value > best[0] + 1e-5:
+                best = (value, act, soc_next)
+        actions.append(best[1])
+        soc = best[2]
+    return actions

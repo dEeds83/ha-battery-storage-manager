@@ -1,7 +1,7 @@
 # Battery Storage Manager
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![Version](https://img.shields.io/badge/version-2.55.1-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
+[![Version](https://img.shields.io/badge/version-2.56.0-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
 
 Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekoppelten Batteriespeichern basierend auf dynamischen Strompreisen (Tibber), Solarprognosen und lernender Verbrauchsoptimierung.
 
@@ -11,7 +11,8 @@ Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekopp
 - **Szenario-DP Optimierung** – Dynamic Programming über 3 Szenarien (erwartet/pessimistisch/optimistisch). v2.49.0: Symmetrisches Vote — sowohl Laden als auch Entladen folgen dem Expected-Szenario; nur ein aktives Charge-Votum aus dem pessimistischen Szenario verhindert Discharge (echtes Veto). Vorher: Discharge brauchte 2/3-Mehrheit, was bei Solar-Unsicherheit Vor-Solar-Entladungen blockierte
 - **Kalman-Filter Solar-Korrektur** – Kombiniert Forecast mit Ist-Messung: reagiert schnell auf Wetteränderungen ohne Überschwingen
 - **Exponentielle Verbrauchsprognose** – Gewichteter Durchschnitt (α=0,85) bevorzugt aktuelle Tage, erkennt Trends
-- **EPEX Predictor Terminal-Value** – Bestimmt ob Akku am Tibber-Ende voll oder leer sein soll (keine falschen Aktionen)
+- **Vorausschau mit Prognosepreisen** – Mit aktivem EPEX Predictor plant der Optimierer die 48 Stunden nach dem letzten Tibber-Preis mit (3 ct/kWh Sicherheitsabschlag). Die Lademenge richtet sich danach, was in teuren Stunden wirklich entladen werden kann
+- **Ladeziel wählbar** – Auswahl „Ladeziel“: „Automatik“ folgt dem Plan, 30–100 % laden beim nächsten Mal gezielt mehr oder weniger. Nach 24 Stunden gilt wieder „Automatik“
 - **Batterie-Zykluskosten** – Konfigurierbarer Degradationskostenparameter (ct/kWh) verhindert unprofitable Mini-Arbitrage
 - **Roundtrip-Effizienz** – Konfigurierbar (Standard 85%), wird automatisch aus Smartshunt V×I-Messdaten kalibriert wenn verfügbar (nach kWh gewichtet, unplausible Tage unter 50 % werden ignoriert)
 - **Ladestörungs-Warnung** – Läuft Netzladen 5 Minuten, ohne dass Leistung am Akku ankommt (Smartshunt V×I < 20 W), erscheint eine HA-Benachrichtigung; `charge_fault` am Betriebsmodus-Sensor bleibt gesetzt, bis beim Netzladen wieder Leistung am Akku ankommt (oder die Integration neu geladen wird)
@@ -233,6 +234,14 @@ Die Integration unterstützt beliebig viele Solarprognose-Sensoren. Alle Prognos
 
 > **Solar-Headroom-Floor:** Mindestanteil der prognostizierten Solar-Tagessumme, der als Akku-Reserve eingeplant wird. 0 = nur reiner Forecast-Surplus, 1 = volle Solar-Erwartung als Reserve. Höher schützt vor Solar-Export bei Hausverbrauchs-Überschätzung, niedriger erlaubt aggressiveres Netz-Laden. Seit v2.49.0 wird der Wert zur Laufzeit nach SOC und Curtailment-Tracker zusätzlich nach unten korrigiert (nie nach oben — der Nutzer-Wert ist Obergrenze).
 
+### Auswahl
+
+| Auswahl | Optionen | Wirkung |
+|---------|----------|---------|
+| Ladeziel | Automatik, 30–100 % (10er-Schritte) | „Automatik“ folgt dem Plan. Ein Prozentwert legt fest, bis zu welchem Ladestand beim nächsten Mal aus dem Netz geladen wird, auch wenn der Plan mehr oder weniger vorsieht |
+
+> **Ladeziel:** Geladen wird in den günstigsten Zeiten vor der nächsten Entladung. Reicht die Zeit nicht, wird so viel wie möglich geladen. Sobald diese Entladung beginnt, wirkt das Ziel nur noch als Obergrenze. Fehlen noch die Preise für den nächsten Tag, wartet das Plugin darauf. Nach 24 Stunden gilt wieder „Automatik“. „Max SOC“ und „Netzladen erlauben“ haben Vorrang, Solarüberschuss wird weiter bis 100 % geladen.
+
 ## Eingebaute Dashboard-Cards
 
 Die Integration liefert zwei Custom Lovelace Cards mit, die **automatisch geladen** werden. Die Cards erscheinen im Card-Picker und unterstützen den visuellen Editor.
@@ -309,6 +318,8 @@ title: Batteriespeicher
 
 ### Dynamic Programming Optimierung
 
+> Mit aktivem EPEX Predictor oder gesetztem Ladeziel plant die [Vorausschau](#epex-predictor-optional) nach demselben Prinzip, aber ohne die Szenarien und Smoothing-Schritte unten.
+
 Statt einfachem greedy Pairing nutzt der Algorithmus **Dynamic Programming** (Bellman-Rückwärtsinduktion) über diskretisierte SOC-Stufen (0,5%-Schritte):
 
 ```
@@ -346,23 +357,23 @@ Zusätzlich wird bei idle/hold zur Laufzeit **Grid-Export automatisch durch Char
 - Berücksichtigt **SOC-Limits** in der Bewertung (statt nachträglicher Korrektur)
 - Integriert **Effizienz und Zykluskosten** direkt in die Bewertung
 - Optimiert automatisch über **48h+** wenn morgen-Preise verfügbar sind
-- EPEX Terminal-Value erweitert den Horizont ohne falsche Aktionen zu erzeugen
+- EPEX-Vorausschau erweitert den Horizont, ohne Aktionen für unsichere Zeiträume zu erzeugen
 - Bei 96 Slots (24h × 15min) × 150 SOC-Stufen × 3 Szenarien ≈ ~45.000 Zustände (< 15ms Rechenzeit)
 
 ### EPEX Predictor (optional)
 
-Wenn aktiviert, beeinflusst die EPEX-Prognose die Planung über einen **Terminal-Value** – es werden **keine** Lade-/Entlade-Aktionen für prognostizierte Zeiträume erzeugt:
+Wenn aktiviert, plant der Optimierer über den letzten Tibber-Preis hinaus. Lade- und Entlade-Aktionen entstehen weiterhin **nur** für Zeiträume mit festen Preisen:
 
 - **Datenquelle:** [EpexPredictor](https://github.com/b3nn0/EpexPredictor) – statistisches Modell basierend auf Wetter- und Lastdaten
-- **Lineare Regression:** Berechnet `Tibber ≈ a + b × EPEX` aus dem Überlappungsbereich (Fixkosten + MwSt)
-- **Terminal-Value:** Bestimmt ob der Akku am Ende des Tibber-Fensters voll oder leer sein soll
-  - Hohe EPEX-Preise vorhergesagt → DP bewertet hohen End-SOC positiv → lädt mehr
-  - Niedrige EPEX-Preise → End-SOC neutral → entlädt alles Profitable
+- **Lineare Regression:** Berechnet `Tibber ≈ a + b × EPEX` aus bereits veröffentlichten Börsenpreisen (Fixkosten + MwSt)
+- **Vorausschau:** Die 48 Stunden nach dem letzten Tibber-Preis werden stundenweise mitgerechnet, inklusive Verbrauchs- und Solarprognose
+  - Teure Folgetage → es wird mehr geladen und Energie aufgehoben
+  - Günstige Folgenacht → es wird nicht auf Vorrat geladen
+- **Sicherheitsabschlag:** Prognosepreise gehen mit 3 ct/kWh weniger ein, weil vorhergesagte Preisspitzen oft niedriger ausfallen
+- **Kein pauschales Auffüllen:** Szenario-DP und Post-Smoothing (siehe oben) werden nur noch ohne Prognose verwendet. Das gilt auch für Pre-Solar-Discharge, denn überlaufende Solarenergie bewertet die Vorausschau selbst
 - **Visualisierung:** EPEX-Preise optional in der Plan-Card einblendbar (Button "Prognose anzeigen")
 - **Caching:** Alle 2 Stunden aktualisiert
 - **Regionen:** DE (Standard), AT, BE, NL, SE1-4, DK1-2
-
-**Beispiel:** Tibber endet morgen 23:45. EPEX sagt hohe Preise für übermorgen vorher → Terminal-Value 5 ct/kWh → DP entscheidet sich, den Akku am Tibber-Ende bei 80% statt 20% zu belassen.
 
 ### Solar-Laden (AC-gekoppelt)
 

@@ -38,6 +38,10 @@ DEFAULT_HOUSE_CONSUMPTION_W = 500  # average house consumption in watts
 CONF_EPEX_PREDICTOR_ENABLED = "epex_predictor_enabled"  # enable EPEX long-term forecast
 CONF_EPEX_PREDICTOR_REGION = "epex_predictor_region"  # EPEX region (DE, AT, etc.)
 DEFAULT_EPEX_PREDICTOR_REGION = "DE"
+# Planning with forecast prices beyond the known Tibber prices
+EPEX_LOOKAHEAD_HOURS = 48
+EPEX_LOOKAHEAD_DISCOUNT = 0.03  # EUR/kWh safety margin on forecast prices
+CHARGE_TARGET_VALID_HOURS = 24  # a manual charge target falls back to automatic
 EPEX_PREDICTOR_BASE_URL = "https://epexpredictor.batzill.com"
 CONF_BATTERY_CYCLE_COST = "battery_cycle_cost"  # ct/kWh cost per charge/discharge cycle
 DEFAULT_BATTERY_CYCLE_COST = 10.0  # ct/kWh (typical LFP: ~3000€ / 6000 cycles / 5 kWh)
@@ -88,7 +92,7 @@ STRATEGY_SELF_CONSUMPTION = "self_consumption"
 STRATEGY_MANUAL = "manual"
 
 # Platforms
-PLATFORMS = ["sensor", "switch", "number"]
+PLATFORMS = ["sensor", "switch", "number", "select"]
 
 # Attributes
 ATTR_CURRENT_PRICE = "current_price"

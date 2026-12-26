@@ -19,6 +19,9 @@ from homeassistant.util import dt as dt_util
 import aiohttp
 
 from .const import (
+    CHARGE_TARGET_VALID_HOURS,
+    EPEX_LOOKAHEAD_DISCOUNT,
+    EPEX_LOOKAHEAD_HOURS,
     ATTR_BATTERY_PLAN,
     ATTR_CURRENT_PRICE,
     ATTR_ESTIMATED_SAVINGS,
@@ -280,6 +283,13 @@ class BatteryStorageCoordinator(
         self._epex_markup: dict | None = None  # regression coefficients {a, b}
         self._epex_terminal_value_per_kwh: float = 0.0  # EUR/kWh incentive for end SOC
         self._epex_visualization: list[dict] = []  # scaled prices for UI only
+        self._epex_known_until: datetime | None = None  # end of published prices
+        self._lookahead_prices: list[dict] = []  # forecast prices used for planning
+
+        # Manual target for the next charge (None = automatic)
+        self._charge_target_soc: float | None = None
+        self._charge_target_until: datetime | None = None
+        self._charge_target_deadline: datetime | None = None
 
         # Battery economics
         self._cycle_cost = self._config.get(
@@ -1580,6 +1590,7 @@ class BatteryStorageCoordinator(
         """
         now = dt_util.now()
 
+        self._refresh_charge_target(now)
         slot_data, slot_h = self._build_slot_data(now)
         if not slot_data:
             self._battery_plan = []
@@ -1761,85 +1772,132 @@ class BatteryStorageCoordinator(
         n = len(slot_data)
         hourly_data = slot_data
 
-        # ── Scenario-based DP ────────────────────────────────────
-        scenarios = [
-            {"name": "expected",    "solar_factor": 1.0, "consumption_factor": 1.0},
-            {"name": "pessimistic", "solar_factor": 0.6, "consumption_factor": 1.2},
-            {"name": "optimistic",  "solar_factor": 1.2, "consumption_factor": 0.8},
-        ]
+        # With forecast prices (or a manual target) plan exactly across the
+        # end of the known prices. The heuristic pipeline below stays in use
+        # only without a forecast.
+        future_data = self._build_future_slots(slot_data, slot_h, discharge_power_w)
+        target_soc = getattr(self, "_charge_target_soc", None)
+        use_lookahead = bool(future_data) or target_soc is not None
 
-        scenario_actions: list[list[str]] = []
-        scenario_profits: list[float] = []
-
-        for scenario in scenarios:
-            sf = scenario["solar_factor"]
-            cf = scenario["consumption_factor"]
-
-            # Adjust slot data for this scenario
+        if use_lookahead:
             for h in hourly_data:
-                adj_solar = h["solar_kwh"] * sf
-                adj_house = h["house_w"] * cf / 1000 * slot_h
-                adj_surplus = max(0, adj_solar - adj_house)
-                if charge_kwh_slot > 0:
-                    h["_scn_grid_frac"] = max(0, charge_kwh_slot - adj_surplus) / charge_kwh_slot
-                else:
-                    h["_scn_grid_frac"] = 1.0
+                h["charge_kwh"] = charge_kwh_slot
+            for h in future_data:
+                h["charge_kwh"] = charge_power_w / 1000 * h["slot_h"]
+            grid_max_soc = dp_max_soc
+            if target_soc is not None:
+                # An explicit target outranks the solar headroom.
+                grid_max_soc = max(grid_max_soc, min(self._max_soc, target_soc))
+            terminal = max(
+                0.0,
+                self._epex_terminal_value_per_kwh
+                - EPEX_LOOKAHEAD_DISCOUNT * efficiency,
+            )
+            if not future_data:
+                prices = sorted(h["price"] for h in hourly_data)
+                terminal = max(0.0, prices[n // 2] * efficiency * 0.85
+                               - cycle_cost_eur / 2)
+            solver_args = {
+                "cap": cap,
+                "efficiency": efficiency,
+                "cycle_cost_eur": cycle_cost_eur,
+                "min_soc": self._min_soc,
+                "solar_max_soc": SOLAR_MAX_SOC,
+                "terminal_value_per_kwh": terminal,
+            }
+            target_args = {}
+            if target_soc is not None:
+                target_args = self._plan_charge_target(
+                    now, hourly_data, slot_h,
+                    lambda: optimizer.solve_lookahead(
+                        hourly_data, future_data, current_soc,
+                        max_soc=dp_max_soc, **solver_args,
+                    )[0],
+                )
+            actions, actual_profit = optimizer.solve_lookahead(
+                hourly_data, future_data, current_soc,
+                max_soc=grid_max_soc, **solver_args, **target_args,
+            )
+        else:
+            # ── Scenario-based DP ────────────────────────────────────
+            scenarios = [
+                {"name": "expected",    "solar_factor": 1.0, "consumption_factor": 1.0},
+                {"name": "pessimistic", "solar_factor": 0.6, "consumption_factor": 1.2},
+                {"name": "optimistic",  "solar_factor": 1.2, "consumption_factor": 0.8},
+            ]
 
-            actions, profit = optimizer.solve_dp(
-                hourly_data, n, current_soc, charge_kwh_slot, discharge_kwh_slot,
-                cap, efficiency, cycle_cost_eur, slot_h,
+            scenario_actions: list[list[str]] = []
+            scenario_profits: list[float] = []
+
+            for scenario in scenarios:
+                sf = scenario["solar_factor"]
+                cf = scenario["consumption_factor"]
+
+                # Adjust slot data for this scenario
+                for h in hourly_data:
+                    adj_solar = h["solar_kwh"] * sf
+                    adj_house = h["house_w"] * cf / 1000 * slot_h
+                    adj_surplus = max(0, adj_solar - adj_house)
+                    if charge_kwh_slot > 0:
+                        h["_scn_grid_frac"] = max(0, charge_kwh_slot - adj_surplus) / charge_kwh_slot
+                    else:
+                        h["_scn_grid_frac"] = 1.0
+
+                actions, profit = optimizer.solve_dp(
+                    hourly_data, n, current_soc, charge_kwh_slot, discharge_kwh_slot,
+                    cap, efficiency, cycle_cost_eur, slot_h,
+                    min_soc=self._min_soc,
+                    max_soc=dp_max_soc,
+                    epex_terminal_value_per_kwh=self._epex_terminal_value_per_kwh,
+                    battery_efficiency=self._battery_efficiency,
+                    solar_max_soc=SOLAR_MAX_SOC,
+                )
+                scenario_actions.append(actions)
+                scenario_profits.append(profit)
+
+            # Restore original grid_fraction for plan building
+            for h in hourly_data:
+                h["_scn_grid_frac"] = h["grid_fraction"]
+
+            # v2.49.0: Symmetrisches Voting. Charge folgt expected; Discharge
+            # ebenfalls expected, ausser pessimistic widerspricht AKTIV mit
+            # "charge" (echtes Veto). Vorher: Discharge brauchte 2/3-Mehrheit,
+            # was bei "pessimistic = idle/hold" Discharges gestrichen hat —
+            # an sonnigen Tagen Hauptgrund fuer ausbleibende Vor-Solar-Entladung.
+            expected = scenario_actions[0]
+            pessimistic = scenario_actions[1]
+            actions = []
+            for t in range(n):
+                exp_act = expected[t]
+                if exp_act == "charge":
+                    actions.append("charge")
+                elif exp_act == "discharge":
+                    # Nur ablehnen wenn pessimistic AKTIV laden will — also
+                    # rechnet das schlechte Szenario erwartet eine Knappheit,
+                    # die Discharge unwirtschaftlich macht.
+                    if pessimistic[t] == "charge":
+                        actions.append("idle")
+                    else:
+                        actions.append("discharge")
+                else:
+                    actions.append(exp_act if exp_act in ("idle", "hold") else "idle")
+
+            # Use the pessimistic profit as the reported profit (conservative)
+            actual_profit = scenario_profits[1]  # pessimistic scenario
+
+            _LOGGER.debug(
+                "Scenario DP: expected=%.3f, pessimistic=%.3f, optimistic=%.3f EUR",
+                scenario_profits[0], scenario_profits[1], scenario_profits[2],
+            )
+
+            # ── Smooth micro-cycles ─────────────────────────────────
+            actions, smoothed = optimizer.smooth_plan(
+                actions, hourly_data, n, efficiency, cycle_cost_eur,
+                charge_kwh_slot, discharge_kwh_slot, cap, current_soc,
                 min_soc=self._min_soc,
                 max_soc=dp_max_soc,
-                epex_terminal_value_per_kwh=self._epex_terminal_value_per_kwh,
-                battery_efficiency=self._battery_efficiency,
-                solar_max_soc=SOLAR_MAX_SOC,
+                slot_h=slot_h,
             )
-            scenario_actions.append(actions)
-            scenario_profits.append(profit)
-
-        # Restore original grid_fraction for plan building
-        for h in hourly_data:
-            h["_scn_grid_frac"] = h["grid_fraction"]
-
-        # v2.49.0: Symmetrisches Voting. Charge folgt expected; Discharge
-        # ebenfalls expected, ausser pessimistic widerspricht AKTIV mit
-        # "charge" (echtes Veto). Vorher: Discharge brauchte 2/3-Mehrheit,
-        # was bei "pessimistic = idle/hold" Discharges gestrichen hat —
-        # an sonnigen Tagen Hauptgrund fuer ausbleibende Vor-Solar-Entladung.
-        expected = scenario_actions[0]
-        pessimistic = scenario_actions[1]
-        actions = []
-        for t in range(n):
-            exp_act = expected[t]
-            if exp_act == "charge":
-                actions.append("charge")
-            elif exp_act == "discharge":
-                # Nur ablehnen wenn pessimistic AKTIV laden will — also
-                # rechnet das schlechte Szenario erwartet eine Knappheit,
-                # die Discharge unwirtschaftlich macht.
-                if pessimistic[t] == "charge":
-                    actions.append("idle")
-                else:
-                    actions.append("discharge")
-            else:
-                actions.append(exp_act if exp_act in ("idle", "hold") else "idle")
-
-        # Use the pessimistic profit as the reported profit (conservative)
-        actual_profit = scenario_profits[1]  # pessimistic scenario
-
-        _LOGGER.debug(
-            "Scenario DP: expected=%.3f, pessimistic=%.3f, optimistic=%.3f EUR",
-            scenario_profits[0], scenario_profits[1], scenario_profits[2],
-        )
-
-        # ── Smooth micro-cycles ─────────────────────────────────
-        actions, smoothed = optimizer.smooth_plan(
-            actions, hourly_data, n, efficiency, cycle_cost_eur,
-            charge_kwh_slot, discharge_kwh_slot, cap, current_soc,
-            min_soc=self._min_soc,
-            max_soc=dp_max_soc,
-            slot_h=slot_h,
-        )
 
         # v2.49.0: Aktive Pre-Solar-Discharge.
         # DP+Smoothing wissen zwar von Solar-Surplus, halten sich aber
@@ -1847,13 +1905,16 @@ class BatteryStorageCoordinator(
         # Projektion zeigt, dass wir trotzdem ueberlaufen, konvertieren
         # wir die teuersten idle/hold-Slots vor dem Overflow aktiv zu
         # Discharge — gegen das Wegwerfen von Solarenergie.
-        forced_count, forced_kwh, forced_indices = optimizer.force_pre_solar_discharge(
-            actions, hourly_data, current_soc,
-            charge_kwh_slot, discharge_kwh_slot, cap,
-            min_soc=self._min_soc,
-            max_soc=self._max_soc,  # echtes Limit, nicht dp_max_soc
-            solar_max_soc=SOLAR_MAX_SOC,
-        )
+        # Der Vorausschau-Planer bewertet ueberlaufende Solarenergie bereits.
+        forced_count, forced_kwh, forced_indices = 0, 0.0, set()
+        if not use_lookahead:
+            forced_count, forced_kwh, forced_indices = optimizer.force_pre_solar_discharge(
+                actions, hourly_data, current_soc,
+                charge_kwh_slot, discharge_kwh_slot, cap,
+                min_soc=self._min_soc,
+                max_soc=self._max_soc,  # echtes Limit, nicht dp_max_soc
+                solar_max_soc=SOLAR_MAX_SOC,
+            )
         self._pre_solar_forced_slots = forced_count
         if forced_count > 0:
             forced_msg = (
@@ -1885,7 +1946,8 @@ class BatteryStorageCoordinator(
         # ("netto -X ct"-Slots). Demoten, wenn der Roundtrip gegen den
         # guenstigsten spaeteren Charge nicht profitabel ist. force_pre_solar-
         # Slots bleiben geschuetzt (bewusst gegen Solar-Export erzwungen).
-        predis_demoted = optimizer.remove_unprofitable_predischarge(
+        # Der Vorausschau-Planer bewertet Wiederaufladung bereits exakt.
+        predis_demoted = 0 if use_lookahead else optimizer.remove_unprofitable_predischarge(
             actions, hourly_data, efficiency, cycle_cost_eur,
             protect_indices=forced_indices,
         )
@@ -1931,6 +1993,9 @@ class BatteryStorageCoordinator(
         # ── Build plan with SOC simulation and reasons ───────────
         self._battery_plan = []
         estimated_soc = current_soc
+        charge_limit = (
+            self._max_soc if target_soc is None else min(self._max_soc, target_soc)
+        )
         charge_count = 0
         discharge_count = 0
         grid_charge_kwh = 0.0
@@ -1941,10 +2006,10 @@ class BatteryStorageCoordinator(
             delta_kwh = 0.0
 
             if action == "charge":
-                if estimated_soc >= self._max_soc:
+                if estimated_soc >= charge_limit:
                     action = "idle"
                 else:
-                    delta_kwh = min(charge_kwh_slot, (self._max_soc - estimated_soc) / 100 * cap)
+                    delta_kwh = min(charge_kwh_slot, (charge_limit - estimated_soc) / 100 * cap)
                     grid_charge_kwh += delta_kwh * h["grid_fraction"]
                     total_charge_kwh += delta_kwh
             elif action == "discharge":
@@ -2020,6 +2085,11 @@ class BatteryStorageCoordinator(
             [h["price"] for h in hourly_data], efficiency
         )
 
+        if target_soc is not None:
+            self._plan_summary += f" | Ladeziel {target_soc:.0f} %"
+            if self._charge_target_deadline is None:
+                self._plan_summary += " (wartet auf neue Preise)"
+
         self._estimated_savings = round(max(0, actual_profit), 2)
 
         _LOGGER.debug(
@@ -2082,13 +2152,131 @@ class BatteryStorageCoordinator(
             return "Halten f\u00fcr teure Stunden"
         return "Keine Aktion"
 
+    def set_charge_target(
+        self,
+        soc: float | None,
+        until: datetime | None = None,
+        deadline: datetime | None = None,
+    ) -> None:
+        """Set the target SOC for the next charge, ``None`` = automatic.
+
+        The target expires after ``CHARGE_TARGET_VALID_HOURS`` so a forgotten
+        setting does not influence the following nights. *until* and
+        *deadline* are only passed when restoring after a restart.
+        """
+        self._charge_target_soc = soc
+        self._charge_target_until = None
+        self._charge_target_deadline = None
+        if soc is not None:
+            self._charge_target_until = until or (
+                dt_util.now() + timedelta(hours=CHARGE_TARGET_VALID_HOURS)
+            )
+            self._charge_target_deadline = deadline
+
+    def _refresh_charge_target(self, now: datetime) -> None:
+        """Return to automatic once the manual target has expired."""
+        if getattr(self, "_charge_target_soc", None) is None:
+            return
+        if self._charge_target_until is not None and now >= self._charge_target_until:
+            self.set_charge_target(None)
+            self._log_optimization("Ladeziel abgelaufen, wieder Automatik")
+
+    def _plan_charge_target(
+        self, now: datetime, slots: list[dict], slot_h: float, automatic_plan
+    ) -> dict[str, Any]:
+        """Return the solver arguments for the manual target.
+
+        The time by which the target must be reached is fixed once. Derived
+        anew on every refresh it would move to the next cheap window as soon
+        as the automatic plan has enough energy, and charging would stop.
+        After that time the target only limits further charging.
+        """
+        until = self._charge_target_until
+        slot = timedelta(hours=slot_h)
+        applies = sum(
+            1 for s in slots if until is None or s["start_dt"] + slot <= until
+        )
+
+        if self._charge_target_deadline is None:
+            index = optimizer.find_target_deadline(automatic_plan(), slots, applies)
+            if index is not None:
+                self._charge_target_deadline = slots[index]["start_dt"]
+            elif applies < len(slots) or len(slots) * slot_h < 6:
+                # No discharge before expiry: use the whole time. With more
+                # prices to come, wait for them (cheaper hours may follow).
+                self._charge_target_deadline = (
+                    slots[applies - 1]["start_dt"] + slot if applies else now
+                )
+
+        deadline = self._charge_target_deadline
+        index = None
+        if deadline is not None and now < deadline:
+            index = sum(1 for s in slots if s["start_dt"] < deadline)
+        return {
+            "target_soc": self._charge_target_soc,
+            "target_slots": applies,
+            "target_deadline": index,
+        }
+
+    def _build_future_slots(
+        self, slot_data: list[dict], slot_h: float, discharge_power_w: float
+    ) -> list[dict]:
+        """Build hourly slots from forecast prices after the known prices.
+
+        Prices are reduced by a safety margin, because forecast evening peaks
+        tend to turn out lower than predicted.
+        """
+        prices = getattr(self, "_lookahead_prices", None)
+        if not prices or not slot_data:
+            return []
+        known_end = slot_data[-1]["start_dt"] + timedelta(hours=slot_h)
+        end = known_end + timedelta(hours=EPEX_LOOKAHEAD_HOURS)
+        hours: dict[datetime, list[float]] = {}
+        for p in prices:
+            try:
+                start = datetime.fromisoformat(p["start"])
+                if start.tzinfo is not None:
+                    start = dt_util.as_local(start)
+                elif known_end.tzinfo is not None:
+                    start = start.replace(tzinfo=known_end.tzinfo)
+                if known_end <= start < end:
+                    hour = start.replace(minute=0, second=0, microsecond=0)
+                    hours.setdefault(hour, []).append(p["total"])
+            except (ValueError, TypeError, KeyError):
+                continue
+
+        # Solar forecasts often end earlier than the price forecast. Reuse the
+        # last day that has one, otherwise sunny days would look sunless.
+        solar_by_hour: dict[int, float] = {}
+        for key in sorted(self._solar_forecast):
+            solar_by_hour[int(key[11:13])] = self._solar_forecast[key]
+
+        consumption: dict[Any, dict[int, float]] = {}
+        slots = []
+        for hour in sorted(hours):
+            day = hour.date()
+            if day not in consumption:
+                consumption[day] = self.get_hourly_consumption_forecast(hour)
+            house_w = consumption[day].get(hour.hour, self._house_consumption_w)
+            solar_w = self._solar_forecast.get(
+                hour.strftime("%Y-%m-%dT%H"), solar_by_hour.get(hour.hour, 0.0)
+            )
+            demand_w = max(discharge_power_w * 0.20, house_w - solar_w)
+            slots.append({
+                "price": sum(hours[hour]) / len(hours[hour])
+                - EPEX_LOOKAHEAD_DISCOUNT,
+                "slot_h": 1.0,
+                "discharge_kwh": min(discharge_power_w, demand_w) / 1000,
+                "solar_surplus_kwh": max(0.0, solar_w - house_w) / 1000,
+            })
+        return slots
+
     def _build_slot_data(self, now: datetime) -> tuple[list[dict], float]:
         """Build list of time slots from price forecast.
 
         Supports both hourly and sub-hourly (e.g. 15-min) price data.
         Returns (slots, slot_duration_hours).
         """
-        now_str = now.strftime("%Y-%m-%dT%H:%M")
         slots = []
 
         for p in self._price_forecast:
@@ -2096,15 +2284,16 @@ class BatteryStorageCoordinator(
                 start = datetime.fromisoformat(p["start"])
                 if start.tzinfo is not None:
                     start = dt_util.as_local(start)
+                elif now.tzinfo is not None:
+                    start = start.replace(tzinfo=now.tzinfo)
                 slot_key = start.strftime("%Y-%m-%dT%H:%M")
-                if slot_key >= now_str:
-                    slots.append({
-                        "slot_key": slot_key,
-                        "hour_key": start.strftime("%Y-%m-%dT%H"),
-                        "hour_of_day": start.hour,
-                        "price": p.get("total", 0),
-                        "start_dt": start,
-                    })
+                slots.append({
+                    "slot_key": slot_key,
+                    "hour_key": start.strftime("%Y-%m-%dT%H"),
+                    "hour_of_day": start.hour,
+                    "price": p.get("total", 0),
+                    "start_dt": start,
+                })
             except (ValueError, TypeError):
                 continue
 
@@ -2127,6 +2316,11 @@ class BatteryStorageCoordinator(
             elif 25 <= delta_min <= 35:
                 slot_duration_h = 0.5   # 30 min
             # else: default 1h
+
+        # Keep the running slot: without it the action of the following slot
+        # was executed up to one slot too early.
+        oldest = (now - timedelta(hours=slot_duration_h)).strftime("%Y-%m-%dT%H:%M")
+        unique = [s for s in unique if s["slot_key"] > oldest]
 
         # Log multi-day coverage
         if unique:

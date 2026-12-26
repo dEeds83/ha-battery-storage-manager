@@ -20,7 +20,8 @@ class EpexMixin:
     """Mixin providing EPEX price prediction methods for the coordinator."""
 
     async def _extend_prices_with_epex(self) -> None:
-        """Use EPEX Predictor to set DP terminal value and provide visualization data."""
+        """Use EPEX Predictor for planning beyond Tibber and for visualization."""
+        self._lookahead_prices = []
         if not self._epex_enabled or not self._price_forecast:
             self._epex_terminal_value_per_kwh = 0.0
             return
@@ -59,6 +60,7 @@ class EpexMixin:
             except (ValueError, TypeError):
                 continue
 
+        known_until = getattr(self, "_epex_known_until", None)
         epex_by_hour: dict[str, list[float]] = {}
         epex_future: list[dict] = []
         for p in self._epex_cache:
@@ -67,7 +69,11 @@ class EpexMixin:
                 if start.tzinfo is not None:
                     start = dt_util.as_local(start)
                 hk = start.strftime("%Y-%m-%dT%H")
-                epex_by_hour.setdefault(hk, []).append(p["total"])
+                # Nur veroeffentlichte Boersenpreise fuer die Regression: gegen
+                # Vorhersagen gerechnet ergibt sich ein falscher Aufschlag
+                # (taeglich zwischen Tibber-Update und Cache-Ablauf).
+                if known_until is None or start <= known_until:
+                    epex_by_hour.setdefault(hk, []).append(p["total"])
                 if start > tibber_end:
                     epex_future.append(p)
             except (ValueError, TypeError):
@@ -118,6 +124,8 @@ class EpexMixin:
                 "source": "epex_predictor",
                 "epex_spot": round(p["total"], 4),
             })
+
+        self._lookahead_prices = self._epex_visualization
 
         predicted_prices = sorted(max(0, a + b * p["total"]) for p in epex_future)
         p75_idx = max(0, min(len(predicted_prices) - 1, int(len(predicted_prices) * 0.75)))
@@ -177,6 +185,15 @@ class EpexMixin:
                         "start": entry["startsAt"],
                         "total": entry["total"],
                     })
+
+            self._epex_known_until = None
+            try:
+                known_until = datetime.fromisoformat(data.get("knownUntil"))
+                if known_until.tzinfo is not None:
+                    known_until = dt_util.as_local(known_until)
+                self._epex_known_until = known_until
+            except (ValueError, TypeError):
+                pass
 
             self._epex_cache_time = now
             _LOGGER.debug(
