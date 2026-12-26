@@ -183,7 +183,7 @@ class ForceChargeSwitch(BatteryStorageBaseSwitch):
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self.coordinator.stop_all()
+        await self.coordinator.stop_force_charge()
         self.async_write_ha_state()
 
     def _apply_restored_state(self, is_on: bool) -> None:

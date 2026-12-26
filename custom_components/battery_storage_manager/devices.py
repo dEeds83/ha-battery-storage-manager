@@ -511,6 +511,7 @@ class DevicesMixin:
         haengt), wuerde er sonst ungewollt weiterladen. Braucht einen eigenen
         Ist-Leistungssensor. Im manuellen Betrieb steuert der User selbst,
         ausser beim Zwangsentladen: da haelt die Integration den Lader auf 0.
+        Nach Zwangsladen wird geprueft, bis der Lader abgeregelt hat.
         """
         responsible = not self._manual_enable_grace and (
             self._strategy != STRATEGY_MANUAL
@@ -521,8 +522,13 @@ class DevicesMixin:
             if c.get("type") != CHARGER_TYPE_DIMMER:
                 continue
             enable_switch = c.get("switch", "")
+            measured = c.get("measured_power")
+            if (c.get("target_power") or 0) > 0 or (
+                measured is not None and measured < DIMMER_RUNAWAY_MIN_W
+            ):
+                c.pop("await_ramp_down", None)
             if (
-                not responsible
+                not (responsible or c.get("await_ramp_down"))
                 or not enable_switch
                 or not c.get("actual_power_entity")
                 or (c.get("target_power") or 0) > 0

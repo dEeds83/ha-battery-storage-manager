@@ -2570,6 +2570,17 @@ class BatteryStorageCoordinator(
 
         self._operating_mode = MODE_IDLE
 
+    async def stop_force_charge(self) -> None:
+        """End forced charging but leave the dimmer's enable switch on.
+
+        Automatic mode is off afterwards, so the runaway check would not apply.
+        It stays responsible until the charger has actually ramped down.
+        """
+        await self.stop_all(keep_dimmer_supply=True)
+        for charger in self._chargers:
+            if charger.get("type") == CHARGER_TYPE_DIMMER:
+                charger["await_ramp_down"] = True
+
     async def reset_dimmer_on_start(self) -> None:
         """At integration startup, force any dimmer charger to 0 W.
 

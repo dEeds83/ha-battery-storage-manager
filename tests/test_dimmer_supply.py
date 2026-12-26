@@ -153,3 +153,41 @@ def test_runaway_is_cut_during_forced_discharge(coord, coord_mod):
     coord._operating_mode = coord_mod.MODE_DISCHARGING
     _idle_for(coord, 90)
     assert SOCKET_OFF in _calls(coord)
+
+
+def _end_forced_charge(c, coord_mod):
+    c._strategy = coord_mod.STRATEGY_MANUAL
+    asyncio.run(c.stop_force_charge())
+
+
+def test_end_of_forced_charge_keeps_supply_on(coord, coord_mod):
+    _end_forced_charge(coord, coord_mod)
+    assert ZERO_W in _calls(coord)
+    assert SOCKET_OFF not in _calls(coord)
+    assert ("switch", "turn_off", {"entity_id": "switch.static"}) in _calls(coord)
+    assert coord._operating_mode == coord_mod.MODE_IDLE
+
+
+def test_runaway_after_forced_charge_is_cut(coord, coord_mod):
+    """Automatik ist aus, der Sollwert 0 muss trotzdem ankommen."""
+    _end_forced_charge(coord, coord_mod)
+    _idle_for(coord, 90)
+    assert SOCKET_OFF in _calls(coord)
+
+
+def test_manual_use_after_forced_charge_is_not_cut(coord, coord_mod):
+    """Hat der Lader abgeregelt, steuert danach wieder der User."""
+    _end_forced_charge(coord, coord_mod)
+    coord._chargers[0]["measured_power"] = 8.0
+    _idle_for(coord, 15)
+    coord._chargers[0]["measured_power"] = 1380.0
+    _idle_for(coord, 600)
+    assert SOCKET_OFF not in _calls(coord)
+
+
+def test_forced_charge_switch_uses_soft_stop():
+    """switch.py braucht echtes HA, daher nur die Verdrahtung pruefen."""
+    src = (_PKG_DIR / "switch.py").read_text()
+    body = src.split("class ForceChargeSwitch")[1].split("\nclass ")[0]
+    assert "stop_force_charge()" in body
+    assert "stop_all()" not in body
