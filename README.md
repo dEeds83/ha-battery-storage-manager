@@ -1,7 +1,7 @@
 # Battery Storage Manager
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![Version](https://img.shields.io/badge/version-2.56.1-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
+[![Version](https://img.shields.io/badge/version-2.56.2-blue.svg)](https://github.com/dEeds83/ha-battery-storage-manager)
 
 Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekoppelten Batteriespeichern basierend auf dynamischen Strompreisen (Tibber), Solarprognosen und lernender Verbrauchsoptimierung.
 
@@ -63,6 +63,8 @@ Eine Home Assistant Custom Integration zur intelligenten Steuerung von AC-gekopp
 ## Installation
 
 ### HACS (empfohlen)
+
+> Ab Home Assistant 2026.12 kann der eingebaute **Marketplace** HACS ersetzen. Updates darüber funktionieren ab v2.56.2.
 
 1. Öffne HACS in Home Assistant
 2. Klicke auf **Integrationen** > **Drei-Punkte-Menü** > **Benutzerdefinierte Repositories**
